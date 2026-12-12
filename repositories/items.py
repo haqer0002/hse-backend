@@ -1,5 +1,6 @@
 from asyncpg import Connection
 
+from schemas.moderation import MAX_DATABASE_ID
 from schemas.prediction import PredictRequest
 
 
@@ -36,10 +37,33 @@ class ItemRepository:
                    items.category, items.images_qty
             FROM items
             JOIN users ON users.id = items.seller_id
-            WHERE items.id = $1
+            WHERE items.id = $1 AND NOT items.is_closed
+            FOR SHARE OF items
             """,
             item_id,
         )
         if row is None:
             return None
         return PredictRequest(**dict(row))
+
+    async def is_closed(self, item_id: int) -> bool:
+        if not 0 < item_id <= MAX_DATABASE_ID:
+            return False
+        closed = await self._connection.fetchval(
+            "SELECT is_closed FROM items WHERE id = $1 FOR SHARE", item_id
+        )
+        return bool(closed)
+
+    async def close(self, item_id: int) -> list[int] | None:
+        updated = await self._connection.fetchval(
+            "UPDATE items SET is_closed = TRUE WHERE id = $1 RETURNING id",
+            item_id,
+        )
+        if updated is None:
+            return None
+
+        rows = await self._connection.fetch(
+            "DELETE FROM moderation_results WHERE item_id = $1 RETURNING id",
+            item_id,
+        )
+        return [row["id"] for row in rows]

@@ -1,17 +1,22 @@
 import json
 from contextlib import asynccontextmanager
+from unittest.mock import AsyncMock, MagicMock
+from uuid import uuid4
 
 import pytest
+from asyncpg import Connection
 from fastapi.testclient import TestClient
 from httpx import ASGITransport, AsyncClient
+from redis.asyncio import Redis
 
+import cache
 import database
 from main import app
 from repositories.items import ItemRepository
 from repositories.predictions import PredictionRepository
 from repositories.users import UserRepository
 from routers.users import get_prediction_service
-from services import audit
+from services import audit, prediction
 from services.prediction import PredictionService
 
 
@@ -29,8 +34,32 @@ def advertisement():
 
 
 @pytest.fixture
-def repository():
-    return PredictionRepository()
+def cache_mock():
+    storage = AsyncMock(spec=cache.PredictionCache)
+    storage.get.return_value = None
+    return storage
+
+
+@pytest.fixture
+def connection(monkeypatch):
+    connection = MagicMock(spec=Connection)
+    connection.fetchval.return_value = None
+    connect = MagicMock()
+    connect.return_value.__aenter__.return_value = connection
+    monkeypatch.setattr(database, "connect_db", connect)
+    return connection
+
+
+@pytest.fixture
+def repository(cache_mock, connection):
+    return PredictionRepository(cache_mock)
+
+
+@pytest.fixture(autouse=True)
+def model_sleep(monkeypatch):
+    sleep = AsyncMock()
+    monkeypatch.setattr(prediction, "sleep", sleep)
+    return sleep
 
 
 @pytest.fixture
@@ -61,7 +90,21 @@ def anyio_backend():
 
 
 @pytest.fixture
-async def db(monkeypatch):
+async def redis_cache(monkeypatch):
+    prefix = f"test:{uuid4()}"
+    async with Redis.from_url(cache.REDIS_URL, decode_responses=True) as client:
+        monkeypatch.setattr(cache.prediction_cache, "client", client)
+        monkeypatch.setattr(cache.prediction_cache, "prefix", prefix)
+        try:
+            yield cache.prediction_cache
+        finally:
+            keys = [key async for key in client.scan_iter(match=f"{prefix}:*")]
+            if keys:
+                await client.delete(*keys)
+
+
+@pytest.fixture
+async def db(monkeypatch, redis_cache):
     async with database.connect_db() as connection:
 
         @asynccontextmanager

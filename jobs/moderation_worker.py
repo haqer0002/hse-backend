@@ -11,6 +11,7 @@ from aiokafka import AIOKafkaConsumer, AIOKafkaProducer, ConsumerRecord, TopicPa
 from pydantic import ValidationError
 
 import database
+from cache import prediction_cache
 from repositories.items import ItemRepository
 from repositories.moderation import REQUESTS_TOPIC, ModerationRepository
 from schemas.moderation import ModerationEvent
@@ -59,7 +60,7 @@ async def handle_event(event: ModerationEvent) -> None:
             item = await ItemRepository(connection).get_for_prediction(event.item_id)
             if item is None:
                 raise PermanentModerationError("Item not found")
-            result = has_violations(item)
+            result = await has_violations(item)
             if not await tasks.complete(event, result):
                 raise PermanentModerationError("No matching pending task")
     except CONNECTION_ERRORS as error:
@@ -145,6 +146,7 @@ async def main() -> None:
         loop.add_signal_handler(sig, stop.set)
 
     async with (
+        prediction_cache.client,
         AIOKafkaConsumer(
             REQUESTS_TOPIC,
             bootstrap_servers="localhost:9092",

@@ -6,6 +6,7 @@ import pytest
 pytestmark = pytest.mark.anyio
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("saved_advertisement", "has_violations"),
     [
@@ -25,15 +26,22 @@ async def test_simple_predict(api_client, saved_advertisement, has_violations):
     assert response.json() is has_violations
 
 
+@pytest.mark.integration
 async def test_repositories_create_records(db, saved_advertisement):
     seller_id, item_id = saved_advertisement
 
     seller = await db.fetchrow(
-        "SELECT first_name, last_name, is_verified, violations_qty FROM users WHERE id = $1",
+        """
+        SELECT first_name, last_name, is_verified, violations_qty
+        FROM users WHERE id = $1
+        """,
         seller_id,
     )
     item = await db.fetchrow(
-        "SELECT seller_id, name, description, category, images_qty FROM items WHERE id = $1",
+        """
+        SELECT seller_id, name, description, category, images_qty, is_closed
+        FROM items WHERE id = $1
+        """,
         item_id,
     )
 
@@ -51,9 +59,11 @@ async def test_repositories_create_records(db, saved_advertisement):
         "description": "Городской велосипед",
         "category": 2,
         "images_qty": 0,
+        "is_closed": False,
     }
 
 
+@pytest.mark.integration
 async def test_simple_predict_item_not_found(api_client, missing_item_id):
     response = await api_client.get(
         "/simple_predict", params={"item_id": missing_item_id}
@@ -63,6 +73,7 @@ async def test_simple_predict_item_not_found(api_client, missing_item_id):
     assert response.json() == {"detail": "Item not found"}
 
 
+@pytest.mark.integration
 async def test_simple_predict_audit(api_client, saved_advertisement, audit_log):
     _, item_id = saved_advertisement
     response = await api_client.get("/simple_predict", params={"item_id": item_id})

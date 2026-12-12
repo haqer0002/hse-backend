@@ -1,10 +1,11 @@
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Response
 
 import database
 from repositories.moderation import ModerationRepository
+from repositories.predictions import predictions
 from schemas.moderation import (
-    AsyncPredictRequest,
     DatabaseId,
+    ItemRequest,
     ModerationResult,
     PendingTask,
 )
@@ -21,7 +22,7 @@ router = APIRouter()
         500: {"description": "Внутренняя ошибка сервиса"},
     },
 )
-async def async_predict(request: AsyncPredictRequest) -> PendingTask:
+async def async_predict(request: ItemRequest) -> PendingTask:
     async with database.connect_db() as connection:
         task_id = await ModerationRepository(connection).create(request.item_id)
     if task_id is None:
@@ -39,8 +40,23 @@ async def async_predict(request: AsyncPredictRequest) -> PendingTask:
     },
 )
 async def moderation_result(task_id: DatabaseId) -> ModerationResult:
-    async with database.connect_db() as connection:
-        result = await ModerationRepository(connection).get(task_id)
+    result = await predictions.get_result(task_id)
     if result is None:
         raise HTTPException(status_code=404, detail="Task not found")
     return result
+
+
+@router.post(
+    "/close",
+    status_code=204,
+    summary="Закрыть объявление",
+    responses={
+        400: {"description": "Неверный идентификатор объявления"},
+        404: {"description": "Объявление не найдено"},
+        500: {"description": "Внутренняя ошибка сервиса"},
+    },
+)
+async def close(request: ItemRequest) -> Response:
+    if not await predictions.close(request.item_id):
+        raise HTTPException(status_code=404, detail="Item not found")
+    return Response(status_code=204)

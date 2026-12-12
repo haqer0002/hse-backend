@@ -2,21 +2,25 @@ from uuid import UUID, uuid4
 
 from asyncpg import Connection
 
-from schemas.moderation import ModerationEvent, ModerationResult
+from cache import PredictionCache, prediction_cache
+from schemas.moderation import ModerationEvent
 
 REQUESTS_TOPIC = "moderation.requests"
 
 
 class ModerationRepository:
-    def __init__(self, connection: Connection) -> None:
+    def __init__(
+        self, connection: Connection, cache: PredictionCache = prediction_cache
+    ) -> None:
         self._connection = connection
+        self._cache = cache
 
     async def create(self, item_id: int) -> int | None:
         async with self._connection.transaction():
             row = await self._connection.fetchrow(
                 """
                 INSERT INTO moderation_results (item_id)
-                SELECT id FROM items WHERE id = $1
+                SELECT id FROM items WHERE id = $1 AND NOT is_closed FOR SHARE
                 RETURNING id AS task_id, item_id, created_at
                 """,
                 item_id,
@@ -36,17 +40,6 @@ class ModerationRepository:
                 event.model_dump_json(),
             )
             return event.task_id
-
-    async def get(self, task_id: int) -> ModerationResult | None:
-        row = await self._connection.fetchrow(
-            """
-            SELECT id AS task_id, status, is_violation, error_message
-            FROM moderation_results
-            WHERE id = $1
-            """,
-            task_id,
-        )
-        return ModerationResult(**row) if row else None
 
     async def mark_processed(self, event_id: UUID) -> bool:
         inserted = await self._connection.fetchval(
@@ -70,15 +63,21 @@ class ModerationRepository:
             event.item_id,
             result,
         )
-        return task_id is not None
+        if task_id is None:
+            return False
+        await self._cache.delete(f"task:{task_id}", f"item:{event.item_id}")
+        return True
 
     async def fail(self, task_id: int, error: str) -> None:
-        await self._connection.execute(
+        updated = await self._connection.fetchval(
             """
             UPDATE moderation_results
             SET status = 'failed', error_message = $2, processed_at = now()
             WHERE id = $1 AND status = 'pending'
+            RETURNING id
             """,
             task_id,
             error,
         )
+        if updated is not None:
+            await self._cache.delete(f"task:{task_id}")

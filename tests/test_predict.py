@@ -1,5 +1,5 @@
 import json
-from unittest.mock import Mock
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -139,7 +139,7 @@ def test_invalid_body(client, body):
 @pytest.mark.parametrize("error_type", [RuntimeError, ValueError])
 def test_business_logic_error(client, advertisement, service, monkeypatch, error_type):
     monkeypatch.setattr(
-        service, "predict", Mock(side_effect=error_type("Business logic failed"))
+        service, "predict", AsyncMock(side_effect=error_type("Business logic failed"))
     )
 
     response = client.post("/predict", json=advertisement)
@@ -150,7 +150,7 @@ def test_business_logic_error(client, advertisement, service, monkeypatch, error
 
 def test_repository_error(client, advertisement, repository, monkeypatch):
     monkeypatch.setattr(
-        repository, "save", Mock(side_effect=RuntimeError("Repository failed"))
+        repository, "save", AsyncMock(side_effect=RuntimeError("Repository failed"))
     )
 
     response = client.post("/predict", json=advertisement)

@@ -10,6 +10,7 @@ from repositories import moderation
 pytestmark = pytest.mark.anyio
 
 
+@pytest.mark.integration
 async def test_async_predict(db, api_client, saved_advertisement):
     _, item_id = saved_advertisement
     response = await api_client.post("/async_predict", json={"item_id": item_id})
@@ -33,6 +34,7 @@ async def test_async_predict(db, api_client, saved_advertisement):
     assert datetime.fromisoformat(payload["created_at"]) == task["created_at"]
 
 
+@pytest.mark.integration
 async def test_async_predict_item_not_found(api_client, missing_item_id):
     response = await api_client.post(
         "/async_predict", json={"item_id": missing_item_id}
@@ -53,6 +55,7 @@ async def test_missing_item_id(api_client):
     assert response.status_code == 400
 
 
+@pytest.mark.integration
 async def test_outbox_failure_rolls_back_task(db, pending_event, monkeypatch):
     item_id = pending_event["item_id"]
     monkeypatch.setattr(moderation, "uuid4", lambda: UUID(pending_event["event_id"]))
@@ -65,6 +68,7 @@ async def test_outbox_failure_rolls_back_task(db, pending_event, monkeypatch):
     ) == 1
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("status", "result", "error"),
     [
@@ -98,6 +102,7 @@ async def test_moderation_result(db, api_client, pending_event, status, result, 
     }
 
 
+@pytest.mark.integration
 async def test_missing_task(db, api_client, pending_event):
     task_id = pending_event["task_id"]
     await db.execute("DELETE FROM moderation_results WHERE id = $1", task_id)

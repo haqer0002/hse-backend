@@ -43,11 +43,12 @@ def sleep(monkeypatch):
 
 @pytest.fixture
 def predict(monkeypatch):
-    predict = Mock(wraps=worker.has_violations)
+    predict = AsyncMock(wraps=worker.has_violations)
     monkeypatch.setattr(worker, "has_violations", predict)
     return predict
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT])
 async def test_shutdown_finishes_current_message(sig, message, predict, monkeypatch):
     handlers = {}
@@ -75,6 +76,7 @@ async def test_shutdown_finishes_current_message(sig, message, predict, monkeypa
     producer.__aexit__.assert_awaited_once()
 
 
+@pytest.mark.integration
 async def test_duplicate_event(db, consumer, producer, message, pending_event, predict):
     await worker.process_message(consumer, producer, message)
     await worker.process_message(consumer, producer, message)
@@ -91,6 +93,7 @@ async def test_duplicate_event(db, consumer, producer, message, pending_event, p
     assert row["processed_at"] is not None
 
 
+@pytest.mark.integration
 async def test_temporary_errors_then_success(
     db, consumer, producer, message, pending_event, predict, sleep
 ):
@@ -108,6 +111,7 @@ async def test_temporary_errors_then_success(
     consumer.commit.assert_awaited_once()
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize(
     ("error", "attempts"),
     [
@@ -144,6 +148,7 @@ async def test_failed_moderation(
     consumer.commit.assert_awaited_once_with({TopicPartition(message.topic, 1): 43})
 
 
+@pytest.mark.integration
 async def test_deleted_item(db, consumer, producer, message, pending_event, sleep):
     await db.execute("DELETE FROM items WHERE id = $1", pending_event["item_id"])
     await worker.process_message(consumer, producer, message)
@@ -155,6 +160,24 @@ async def test_deleted_item(db, consumer, producer, message, pending_event, slee
     ) == "failed"
 
 
+@pytest.mark.integration
+async def test_message_after_close(
+    api_client, pending_event, consumer, producer, message, predict
+):
+    item_id = pending_event["item_id"]
+    url = f"/moderation_result/{pending_event['task_id']}"
+    assert (await api_client.get(url)).json()["status"] == "pending"
+    response = await api_client.post("/close", json={"item_id": item_id})
+    assert response.status_code == 204
+
+    await worker.process_message(consumer, producer, message)
+
+    predict.assert_not_awaited()
+    consumer.commit.assert_awaited_once()
+    assert (await api_client.get(url)).status_code == 404
+
+
+@pytest.mark.integration
 async def test_db_recovers_after_dlq(
     db, consumer, producer, message, pending_event, sleep, monkeypatch
 ):
@@ -173,6 +196,7 @@ async def test_db_recovers_after_dlq(
     consumer.commit.assert_awaited_once()
 
 
+@pytest.mark.integration
 async def test_invalid_message(consumer, producer, message, sleep, predict):
     message.value = b"not json"
     await worker.process_message(consumer, producer, message)
@@ -186,6 +210,7 @@ async def test_invalid_message(consumer, producer, message, sleep, predict):
     consumer.commit.assert_awaited_once()
 
 
+@pytest.mark.integration
 async def test_invalid_message_does_not_fail_pending_task(
     db, consumer, producer, message, pending_event, predict
 ):
@@ -205,6 +230,7 @@ async def test_invalid_message_does_not_fail_pending_task(
     consumer.commit.assert_awaited_once_with({TopicPartition(message.topic, 1): 43})
 
 
+@pytest.mark.integration
 async def test_dlq_failure_does_not_commit(consumer, producer, message):
     message.value = b"{}"
     producer.send_and_wait.side_effect = ConnectionError()

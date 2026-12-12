@@ -1,16 +1,25 @@
 import logging
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.openapi.utils import get_openapi
 from fastapi.responses import JSONResponse
 
+from cache import prediction_cache
 from routers.moderation import router as moderation_router
 from routers.users import router as user_router
 
 logger = logging.getLogger(__name__)
 
-app = FastAPI()
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    async with prediction_cache.client:
+        yield
+
+
+app = FastAPI(lifespan=lifespan)
 app.include_router(user_router)
 app.include_router(moderation_router)
 

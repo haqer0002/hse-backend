@@ -28,6 +28,7 @@ async def empty_queue(db):
     )
 
 
+@pytest.mark.integration
 async def test_relay(db, empty_queue, pending_event):
     producer = Mock(spec=AIOKafkaProducer)
     assert await publish_batch(producer) == 1
@@ -43,6 +44,7 @@ async def test_relay(db, empty_queue, pending_event):
     assert json.loads(kwargs["value"]) == pending_event
 
 
+@pytest.mark.integration
 async def test_relay_kafka_error(db, empty_queue, pending_event):
     producer = Mock(spec=AIOKafkaProducer)
     producer.send_and_wait.side_effect = KafkaError()
@@ -74,6 +76,7 @@ async def cleanup_data(db, empty_queue):
     )
 
 
+@pytest.mark.integration
 async def test_outbox_cleanup(db, cleanup_data):
     await outbox_cleanup.main()
 
@@ -83,6 +86,7 @@ async def test_outbox_cleanup(db, cleanup_data):
     assert {row["age"] for row in rows} == {timedelta(days=1), timedelta(days=7)}
 
 
+@pytest.mark.integration
 async def test_cleanup_skips_locked_job(db, cleanup_data):
     other = await asyncpg.connect(database.DATABASE_URL)
     try:
@@ -103,6 +107,7 @@ def monitor_log(tmp_path, monkeypatch):
     return path
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize(("age", "alert"), [(600, False), (601, True)])
 async def test_monitor(db, empty_queue, pending_event, monitor_log, age, alert):
     await db.execute(

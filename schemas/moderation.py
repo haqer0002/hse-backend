@@ -4,10 +4,11 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
-DatabaseId = Annotated[int, Field(gt=0, le=2_147_483_647)]
+MAX_DATABASE_ID = 2_147_483_647
+DatabaseId = Annotated[int, Field(gt=0, le=MAX_DATABASE_ID)]
 
 
-class AsyncPredictRequest(BaseModel):
+class ItemRequest(BaseModel):
     model_config = ConfigDict(strict=True)
 
     item_id: DatabaseId

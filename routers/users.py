@@ -2,18 +2,17 @@ from typing import Annotated
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
 
-from repositories.predictions import PredictionRepository
+from repositories.predictions import predictions
 from schemas.moderation import DatabaseId
 from schemas.prediction import PredictRequest
 from services.audit import log_prediction
 from services.prediction import PredictionService
 
 router = APIRouter()
-repository = PredictionRepository()
 
 
 def get_prediction_service() -> PredictionService:
-    return PredictionService(repository)
+    return PredictionService(predictions)
 
 
 @router.post(
@@ -27,12 +26,12 @@ def get_prediction_service() -> PredictionService:
         500: {"description": "Внутренняя ошибка сервиса"},
     },
 )
-def predict(
+async def predict(
     advertisement: PredictRequest,
     background_tasks: BackgroundTasks,
     service: Annotated[PredictionService, Depends(get_prediction_service)],
 ) -> bool:
-    result = service.predict(advertisement)
+    result = await service.predict(advertisement)
     background_tasks.add_task(log_prediction, advertisement.item_id, result, "/predict")
     return result
 
