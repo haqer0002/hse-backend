@@ -1,3 +1,4 @@
+import json
 from unittest.mock import Mock
 
 import pytest
@@ -8,6 +9,25 @@ def test_root(client):
 
     assert response.status_code == 200
     assert response.json() == {"message": "Hello World"}
+
+
+def test_predict_audit(client, advertisement, audit_log):
+    client.post("/predict", json=advertisement)
+    advertisement["images_qty"] = 1
+    client.post("/predict", json=advertisement)
+
+    records = [json.loads(line) for line in audit_log.read_text().splitlines()]
+    assert [record["result"] for record in records] == [True, False]
+    assert all(record["endpoint"] == "/predict" for record in records)
+    assert all(record["item_id"] == advertisement["item_id"] for record in records)
+
+
+def test_audit_error_does_not_change_response(client, advertisement, audit_log):
+    audit_log.mkdir()
+    response = client.post("/predict", json=advertisement)
+
+    assert response.status_code == 200
+    assert response.json() is True
 
 
 def test_predict_openapi_contract(client, advertisement):

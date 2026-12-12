@@ -5,12 +5,14 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.openapi.utils import get_openapi
 from fastapi.responses import JSONResponse
 
+from routers.moderation import router as moderation_router
 from routers.users import router as user_router
 
 logger = logging.getLogger(__name__)
 
 app = FastAPI()
 app.include_router(user_router)
+app.include_router(moderation_router)
 
 
 @app.get("/")
@@ -47,8 +49,9 @@ def custom_openapi() -> dict:
             title=app.title, version=app.version, routes=app.routes
         )
         # Валидация возвращает 400 вместо 422
-        for path, method in (("/predict", "post"), ("/simple_predict", "get")):
-            app.openapi_schema["paths"][path][method]["responses"].pop("422", None)
+        for path in app.openapi_schema["paths"].values():
+            for operation in path.values():
+                operation["responses"].pop("422", None)
     return app.openapi_schema
 
 

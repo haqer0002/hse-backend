@@ -1,9 +1,11 @@
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
 
 from repositories.predictions import PredictionRepository
+from schemas.moderation import DatabaseId
 from schemas.prediction import PredictRequest
+from services.audit import log_prediction
 from services.prediction import PredictionService
 
 router = APIRouter()
@@ -27,9 +29,12 @@ def get_prediction_service() -> PredictionService:
 )
 def predict(
     advertisement: PredictRequest,
+    background_tasks: BackgroundTasks,
     service: Annotated[PredictionService, Depends(get_prediction_service)],
 ) -> bool:
-    return service.predict(advertisement)
+    result = service.predict(advertisement)
+    background_tasks.add_task(log_prediction, advertisement.item_id, result, "/predict")
+    return result
 
 
 @router.get(
@@ -44,12 +49,14 @@ def predict(
     },
 )
 async def simple_predict(
-    item_id: Annotated[int, Query(gt=0, le=2_147_483_647)],
+    item_id: DatabaseId,
+    background_tasks: BackgroundTasks,
     service: Annotated[PredictionService, Depends(get_prediction_service)],
 ) -> bool:
-    has_violations = await service.predict_item(item_id)
-    if has_violations is None:
+    result = await service.predict_item(item_id)
+    if result is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Item not found"
         )
-    return has_violations
+    background_tasks.add_task(log_prediction, item_id, result, "/simple_predict")
+    return result

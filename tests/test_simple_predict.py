@@ -1,63 +1,9 @@
-import pytest
-from httpx import ASGITransport, AsyncClient
+import json
+from datetime import datetime
 
-from database import connect_db
-from main import app
-from repositories.items import ItemRepository
-from repositories.users import UserRepository
+import pytest
 
 pytestmark = pytest.mark.anyio
-
-
-@pytest.fixture
-def anyio_backend():
-    return "asyncio"
-
-
-@pytest.fixture
-async def db():
-    async with connect_db() as connection:
-        yield connection
-
-
-@pytest.fixture
-async def saved_advertisement(db, request):
-    is_verified, images_qty = getattr(request, "param", (False, 0))
-    seller_id = await UserRepository(db).create(
-        first_name="Иван",
-        last_name="Петров",
-        is_verified=is_verified,
-        violations_qty=2,
-    )
-    try:
-        item_id = await ItemRepository(db).create(
-            seller_id=seller_id,
-            name="Велосипед",
-            description="Городской велосипед",
-            category=2,
-            images_qty=images_qty,
-        )
-        try:
-            yield seller_id, item_id
-        finally:
-            await db.execute("DELETE FROM items WHERE id = $1", item_id)
-    finally:
-        await db.execute("DELETE FROM users WHERE id = $1", seller_id)
-
-
-@pytest.fixture
-async def missing_item_id(db, saved_advertisement):
-    _, item_id = saved_advertisement
-    await db.execute("DELETE FROM items WHERE id = $1", item_id)
-    return item_id
-
-
-@pytest.fixture
-async def api_client():
-    async with AsyncClient(
-        transport=ASGITransport(app=app), base_url="http://testserver"
-    ) as client:
-        yield client
 
 
 @pytest.mark.parametrize(
@@ -115,6 +61,18 @@ async def test_simple_predict_item_not_found(api_client, missing_item_id):
 
     assert response.status_code == 404
     assert response.json() == {"detail": "Item not found"}
+
+
+async def test_simple_predict_audit(api_client, saved_advertisement, audit_log):
+    _, item_id = saved_advertisement
+    response = await api_client.get("/simple_predict", params={"item_id": item_id})
+
+    record = json.loads(audit_log.read_text())
+    assert datetime.fromisoformat(record["timestamp"])
+    assert record["endpoint"] == "/simple_predict"
+    assert record["item_id"] == item_id
+    assert response.json() is True
+    assert record["result"] is True
 
 
 @pytest.mark.parametrize(

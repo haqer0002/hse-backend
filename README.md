@@ -1,21 +1,30 @@
 ## Установка и запуск
 
-Нужен Python 3.10 или новее. В корне репозитория:
+Нужны Python 3.11 или новее и Docker с Compose. Команды запускай из корня проекта.
 
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 docker compose up -d --wait
+./docker/redpanda/create_topics.sh
 pgmigrate -d db -t latest migrate
-fastapi dev
 ```
 
 При сборке `psycopg2` из исходников нужен `pg_config` из клиентских
 инструментов PostgreSQL. Он должен быть доступен в `PATH`.
 
-После запуска сервис доступен на [localhost:8000](http://127.0.0.1:8000),
-документация Swagger – на [/docs](http://127.0.0.1:8000/docs).
+Запусти каждый процесс в отдельном терминале. В каждом активируй окружение
+командой `source .venv/bin/activate`.
+
+| Процесс | Команда |
+| --- | --- |
+| API | `fastapi dev` |
+| Relay | `python -m jobs.outbox_relay` |
+| Воркер | `python -m jobs.moderation_worker` |
+
+[Swagger](http://127.0.0.1:8000/docs) доступен на порту 8000,
+[Redpanda Console](http://localhost:8080) на порту 8080.
 
 `GET /` возвращает `{"message": "Hello World"}`.
 
@@ -85,25 +94,58 @@ curl 'http://127.0.0.1:8000/simple_predict?item_id=1'
 и возвращает `true` или `false` по тому же правилу, что и `/predict`.
 При неверном ID ответ будет `400`, при отсутствии объявления – `404`.
 
+## Фоновая модерация
+
+Передай ID существующего объявления.
+
+```bash
+curl -X POST http://127.0.0.1:8000/async_predict \
+  -H 'Content-Type: application/json' \
+  -d '{"item_id": 1}'
+```
+
+Сервис вернёт, например, `{"task_id": 42, "status": "pending"}`.
+Чтобы узнать результат, подставь полученный `task_id` в адрес.
+
+```bash
+curl http://127.0.0.1:8000/moderation_result/42
+```
+
+Пока задача в очереди, оба поля `is_violation` и `error_message` равны `null`.
+При статусе `completed` результат будет в `is_violation`, при `failed` причина
+ошибки будет в `error_message`.
+
+## Аудит и мониторинг
+
+Если сервис перезапустится сразу после ответа `/predict` или `/simple_predict`,
+фоновая задача может не успеть записать решение в `logs/predictions.jsonl`.
+Поэтому для модерации вместо `BackgroundTasks` используем PostgreSQL и до ответа
+клиенту сохраняем задачу и событие в `outbox` одной транзакцией.
+
+Для проверки очереди раз в пять минут добавь строку из
+[`jobs/crontab.example`](jobs/crontab.example) в `crontab -e`, заменив
+`/opt/hse-backend` на путь к проекту. Метрики пишутся в `logs/moderation_monitor.log`.
+Если задача ждёт больше десяти минут, в записи будет `"alert": true`.
+
 ## Структура
 
 - `main.py` – приложение, корневой маршрут и обработка ошибок.
-- `routers/users.py` – обработчики `/predict` и `/simple_predict`.
-- `schemas/prediction.py` – поля запроса и проверка типов.
-- `services/prediction.py` – правило модерации.
-- `repositories/predictions.py` – хранение последнего результата по `item_id`
-  в памяти. После перезапуска результаты теряются.
-- `repositories/users.py` и `repositories/items.py` – запросы к PostgreSQL.
-- `db/` – миграция и настройки подключения для `pgmigrate`.
-- `tests/` – тесты API и сервиса.
+- `routers/` – обработчики запросов.
+- `schemas/` – форматы запросов, ответов и событий.
+- `services/` – правило модерации и запись в аудит.
+- `repositories/` – запросы к PostgreSQL и хранение последних результатов
+  синхронных проверок в памяти.
+- `jobs/` – relay, воркер и мониторинг.
+- `db/` – миграции и настройки подключения для `pgmigrate`.
+- `tests/` – тесты API, сервиса и фоновых задач.
 
 ## Тесты
 
-Запусти PostgreSQL и примени миграцию. Затем в том же виртуальном окружении:
+Для тестов нужен PostgreSQL с применёнными миграциями. Kafka запускать не нужно.
 
 ```bash
 pip install -r requirements-dev.txt
 python -m pytest -q tests
 ```
 
-Фикстуры создают записи пользователей и объявлений и удаляют их после тестов.
+После каждого теста фикстура откатывает транзакцию с тестовыми данными.

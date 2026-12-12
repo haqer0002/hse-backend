@@ -1,0 +1,195 @@
+import json
+from datetime import datetime
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+from aiokafka import AIOKafkaConsumer, AIOKafkaProducer, ConsumerRecord, TopicPartition
+
+from jobs import moderation_worker as worker
+
+pytestmark = pytest.mark.anyio
+
+
+@pytest.fixture
+def consumer():
+    return Mock(spec=AIOKafkaConsumer)
+
+
+@pytest.fixture
+def producer():
+    return Mock(spec=AIOKafkaProducer)
+
+
+@pytest.fixture
+def message(pending_event):
+    return Mock(
+        spec=ConsumerRecord,
+        topic="moderation.requests",
+        partition=1,
+        offset=42,
+        key=str(pending_event["item_id"]).encode(),
+        value=json.dumps(pending_event).encode(),
+    )
+
+
+@pytest.fixture
+def sleep(monkeypatch):
+    sleep = AsyncMock()
+    monkeypatch.setattr(worker.asyncio, "sleep", sleep)
+    return sleep
+
+
+@pytest.fixture
+def predict(monkeypatch):
+    predict = Mock(wraps=worker.has_violations)
+    monkeypatch.setattr(worker, "has_violations", predict)
+    return predict
+
+
+async def test_duplicate_event(db, consumer, producer, message, pending_event, predict):
+    await worker.process_message(consumer, producer, message)
+    await worker.process_message(consumer, producer, message)
+
+    predict.assert_called_once()
+    producer.send_and_wait.assert_not_awaited()
+    assert consumer.commit.await_count == 2
+    consumer.commit.assert_awaited_with({TopicPartition(message.topic, 1): 43})
+    row = await db.fetchrow(
+        "SELECT * FROM moderation_results WHERE id = $1", pending_event["task_id"]
+    )
+    assert row["status"] == "completed"
+    assert row["is_violation"] is True
+    assert row["processed_at"] is not None
+
+
+async def test_temporary_errors_then_success(
+    db, consumer, producer, message, pending_event, predict, sleep
+):
+    predict.side_effect = [TimeoutError(), worker.TemporaryModerationError(), False]
+    await worker.process_message(consumer, producer, message)
+
+    assert predict.call_count == 3
+    assert sleep.await_count == 2
+    row = await db.fetchrow(
+        "SELECT * FROM moderation_results WHERE id = $1", pending_event["task_id"]
+    )
+    assert row["status"] == "completed"
+    assert row["is_violation"] is False
+    producer.send_and_wait.assert_not_awaited()
+    consumer.commit.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    ("error", "attempts"),
+    [
+        (worker.PermanentModerationError("Invalid item"), 1),
+        (worker.TemporaryModerationError("Model timeout"), 3),
+    ],
+)
+async def test_failed_moderation(
+    db, consumer, producer, message, pending_event, predict, sleep, error, attempts
+):
+    predict.side_effect = error
+    await worker.process_message(consumer, producer, message)
+
+    assert predict.call_count == attempts
+    assert sleep.await_count == attempts - 1
+    producer.send_and_wait.assert_awaited_once()
+    args, kwargs = producer.send_and_wait.await_args
+    assert args == ("moderation.requests.dlq",)
+    assert kwargs["key"] == message.key
+    payload = json.loads(kwargs["value"])
+    assert payload["original"] == pending_event
+    assert payload["error_type"] == type(error).__name__
+    assert payload["error"] == str(error)
+    assert payload["attempts"] == attempts
+    assert datetime.fromisoformat(payload["failed_at"])
+    assert payload["source"] == {"topic": message.topic, "partition": 1, "offset": 42}
+    row = await db.fetchrow(
+        "SELECT * FROM moderation_results WHERE id = $1", pending_event["task_id"]
+    )
+    assert row["status"] == "failed"
+    assert row["error_message"] == str(error)
+    assert row["is_violation"] is None
+    assert row["processed_at"] is not None
+    consumer.commit.assert_awaited_once_with({TopicPartition(message.topic, 1): 43})
+
+
+async def test_deleted_item(db, consumer, producer, message, pending_event, sleep):
+    await db.execute("DELETE FROM items WHERE id = $1", pending_event["item_id"])
+    await worker.process_message(consumer, producer, message)
+
+    sleep.assert_not_awaited()
+    producer.send_and_wait.assert_awaited_once()
+    assert await db.fetchval(
+        "SELECT status FROM moderation_results WHERE id = $1", pending_event["task_id"]
+    ) == "failed"
+
+
+async def test_db_recovers_after_dlq(
+    db, consumer, producer, message, pending_event, sleep, monkeypatch
+):
+    connection = worker.database.connect_db()
+    connect = Mock(side_effect=[ConnectionError("offline")] * 4 + [connection])
+    monkeypatch.setattr(worker.database, "connect_db", connect)
+    await worker.process_message(consumer, producer, message)
+
+    producer.send_and_wait.assert_awaited_once()
+    payload = json.loads(producer.send_and_wait.await_args.kwargs["value"])
+    assert payload["attempts"] == 3
+    assert payload["error_type"] == "TemporaryModerationError"
+    assert await db.fetchval(
+        "SELECT status FROM moderation_results WHERE id = $1", pending_event["task_id"]
+    ) == "failed"
+    consumer.commit.assert_awaited_once()
+
+
+async def test_invalid_message(consumer, producer, message, sleep, predict):
+    message.value = b"not json"
+    await worker.process_message(consumer, producer, message)
+
+    predict.assert_not_called()
+    sleep.assert_not_awaited()
+    payload = json.loads(producer.send_and_wait.await_args.kwargs["value"])
+    assert payload["original"] == "not json"
+    assert payload["error_type"] == "PermanentModerationError"
+    assert payload["attempts"] == 1
+    consumer.commit.assert_awaited_once()
+
+
+async def test_invalid_message_does_not_fail_pending_task(
+    db, consumer, producer, message, pending_event, predict
+):
+    task_id = pending_event["task_id"]
+    message.value = json.dumps({"task_id": task_id}).encode()
+    await worker.process_message(consumer, producer, message)
+
+    row = await db.fetchrow(
+        "SELECT * FROM moderation_results WHERE id = $1", task_id
+    )
+    assert row["status"] == "pending"
+    assert row["error_message"] is None
+    assert row["processed_at"] is None
+    predict.assert_not_called()
+    producer.send_and_wait.assert_awaited_once()
+    assert producer.send_and_wait.await_args.args == ("moderation.requests.dlq",)
+    consumer.commit.assert_awaited_once_with({TopicPartition(message.topic, 1): 43})
+
+
+async def test_dlq_failure_does_not_commit(consumer, producer, message):
+    message.value = b"{}"
+    producer.send_and_wait.side_effect = ConnectionError()
+    with pytest.raises(ConnectionError):
+        await worker.process_message(consumer, producer, message)
+    consumer.commit.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("attempt", "delay"), [(0, 0.5), (1, 1), (2, 2), (3, 4), (4, 8), (5, 10), (9, 10)]
+)
+@pytest.mark.parametrize("jitter", [0.0, 0.2, 0.5])
+def test_backoff_delay(monkeypatch, attempt, delay, jitter):
+    uniform = Mock(return_value=jitter)
+    monkeypatch.setattr(worker.random, "uniform", uniform)
+    assert worker.backoff_delay(attempt) == pytest.approx(delay + jitter)
+    uniform.assert_called_once_with(0, worker.JITTER)

@@ -1,7 +1,11 @@
-from database import connect_db
+import database
 from repositories.items import ItemRepository
 from repositories.predictions import PredictionRepository
 from schemas.prediction import PredictRequest
+
+
+def has_violations(advertisement: PredictRequest) -> bool:
+    return not (advertisement.is_verified_seller or advertisement.images_qty > 0)
 
 
 class PredictionService:
@@ -9,14 +13,12 @@ class PredictionService:
         self._repository = repository
 
     def predict(self, advertisement: PredictRequest) -> bool:
-        has_violations = not (
-            advertisement.is_verified_seller or advertisement.images_qty > 0
-        )
-        self._repository.save(advertisement.item_id, has_violations)
-        return has_violations
+        result = has_violations(advertisement)
+        self._repository.save(advertisement.item_id, result)
+        return result
 
     async def predict_item(self, item_id: int) -> bool | None:
-        async with connect_db() as connection:
+        async with database.connect_db() as connection:
             advertisement = await ItemRepository(connection).get_for_prediction(item_id)
 
         if advertisement is None:
