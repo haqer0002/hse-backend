@@ -1,7 +1,9 @@
 import asyncio
 import json
 import logging
+import os
 import random
+import signal
 from datetime import datetime, timezone
 
 import asyncpg
@@ -137,18 +139,29 @@ async def process_message(
 
 
 async def main() -> None:
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        loop.add_signal_handler(sig, stop.set)
+
     async with (
         AIOKafkaConsumer(
             REQUESTS_TOPIC,
             bootstrap_servers="localhost:9092",
             group_id="moderation-worker",
+            client_id=f"worker-{os.getpid()}",
             enable_auto_commit=False,
             auto_offset_reset="earliest",
         ) as consumer,
         AIOKafkaProducer(bootstrap_servers="localhost:9092") as producer,
     ):
-        async for msg in consumer:
-            await process_message(consumer, producer, msg)
+        while not stop.is_set():
+            batch = await consumer.getmany(timeout_ms=500, max_records=1)
+            for messages in batch.values():
+                for msg in messages:
+                    if stop.is_set():
+                        return
+                    await process_message(consumer, producer, msg)
 
 
 if __name__ == "__main__":

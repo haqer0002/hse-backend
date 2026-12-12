@@ -1,4 +1,6 @@
+import asyncio
 import json
+import signal
 from datetime import datetime
 from unittest.mock import AsyncMock, Mock
 
@@ -44,6 +46,33 @@ def predict(monkeypatch):
     predict = Mock(wraps=worker.has_violations)
     monkeypatch.setattr(worker, "has_violations", predict)
     return predict
+
+
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT])
+async def test_shutdown_finishes_current_message(sig, message, predict, monkeypatch):
+    handlers = {}
+    loop = asyncio.get_running_loop()
+    monkeypatch.setattr(loop, "add_signal_handler", handlers.__setitem__)
+    consumer = AsyncMock(spec=AIOKafkaConsumer)
+    producer = AsyncMock(spec=AIOKafkaProducer)
+    consumer.__aenter__.return_value = consumer
+    producer.__aenter__.return_value = producer
+    monkeypatch.setattr(worker, "AIOKafkaConsumer", Mock(return_value=consumer))
+    monkeypatch.setattr(worker, "AIOKafkaProducer", Mock(return_value=producer))
+    partition = TopicPartition(message.topic, message.partition)
+    consumer.getmany.side_effect = [{partition: [message]}]
+
+    def predict_and_stop(item):
+        handlers[sig]()
+        return True
+
+    predict.side_effect = predict_and_stop
+    await worker.main()
+
+    consumer.getmany.assert_awaited_once()
+    consumer.commit.assert_awaited_once_with({partition: message.offset + 1})
+    consumer.__aexit__.assert_awaited_once()
+    producer.__aexit__.assert_awaited_once()
 
 
 async def test_duplicate_event(db, consumer, producer, message, pending_event, predict):
