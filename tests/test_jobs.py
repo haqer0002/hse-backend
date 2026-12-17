@@ -8,11 +8,14 @@ import asyncpg
 import pytest
 from aiokafka import AIOKafkaProducer
 from aiokafka.errors import KafkaError
+from prometheus_client import REGISTRY
 
 import database
 from jobs import moderation_monitor as monitor
-from jobs import outbox_cleanup
+from jobs import moderation_worker as worker
+from jobs import outbox_cleanup, outbox_relay
 from jobs.outbox_relay import publish_batch
+from observability.tracing import trace_id
 
 pytestmark = pytest.mark.anyio
 
@@ -51,6 +54,28 @@ async def test_relay_kafka_error(db, empty_queue, pending_event):
     with pytest.raises(KafkaError):
         await publish_batch(producer)
     assert await db.fetchval("SELECT published_at FROM outbox") is None
+
+
+@pytest.mark.integration
+async def test_outbox_metrics_after_publication(db, empty_queue, pending_event, monkeypatch):
+    await db.execute("UPDATE outbox SET created_at = now() - interval '30 seconds'")
+    clock = AsyncMock()
+    clock.sleep.side_effect = asyncio.CancelledError
+    monkeypatch.setattr(outbox_relay, "asyncio", clock)
+
+    async def measure():
+        with pytest.raises(asyncio.CancelledError):
+            await outbox_relay.monitor_outbox()
+        return (
+            REGISTRY.get_sample_value("outbox_unpublished"),
+            REGISTRY.get_sample_value("outbox_oldest_unpublished_age_seconds"),
+        )
+
+    count, age = await measure()
+    await publish_batch(Mock(spec=AIOKafkaProducer))
+    remaining, oldest = await measure()
+    assert count - remaining == 1
+    assert age - oldest == 30
 
 
 @pytest.fixture
@@ -146,3 +171,30 @@ async def test_monitor_already_running(monitor_log):
         fcntl.flock(log, fcntl.LOCK_EX)
         await monitor.main()
     assert monitor_log.read_text() == ""
+
+
+@pytest.mark.integration
+async def test_trace_from_api_to_worker(
+    db, empty_queue, saved_advertisement, api_client, monkeypatch
+):
+    _, item_id = saved_advertisement
+    response = await api_client.post(
+        "/async_predict", json={"item_id": item_id}, headers={"X-Request-ID": "test-42"}
+    )
+    assert response.headers["X-Request-ID"] == "test-42"
+    assert await db.fetchval("SELECT trace_id FROM outbox") == "test-42"
+
+    producer = Mock(spec=AIOKafkaProducer)
+    await publish_batch(producer)
+    args, kwargs = producer.send_and_wait.await_args
+    assert kwargs["headers"] == [("trace_id", b"test-42")]
+
+    async def predict(item):
+        assert trace_id.get() == "test-42"
+        return False
+
+    monkeypatch.setattr(worker, "has_violations", predict)
+    message = Mock(topic=args[0], partition=0, offset=0, **kwargs)
+    await worker.process_message(AsyncMock(), producer, message)
+    assert trace_id.get() == "-"
+    assert await db.fetchval("SELECT status FROM moderation_results") == "completed"

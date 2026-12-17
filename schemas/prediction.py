@@ -1,4 +1,4 @@
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, StrictBool
 
 
 class PredictRequest(BaseModel):
@@ -11,3 +11,8 @@ class PredictRequest(BaseModel):
     description: str
     category: int
     images_qty: int
+
+
+class CachedPrediction(BaseModel):
+    input: PredictRequest
+    result: StrictBool

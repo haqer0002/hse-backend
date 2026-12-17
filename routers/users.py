@@ -24,6 +24,7 @@ def get_prediction_service() -> PredictionService:
     responses={
         400: {"description": "Некорректные входные данные"},
         500: {"description": "Внутренняя ошибка сервиса"},
+        503: {"description": "Временно недоступно"},
     },
 )
 async def predict(
@@ -45,6 +46,7 @@ async def predict(
         400: {"description": "Неверный идентификатор объявления"},
         404: {"description": "Объявление не найдено"},
         500: {"description": "Внутренняя ошибка сервиса"},
+        503: {"description": "Временно недоступно"},
     },
 )
 async def simple_predict(

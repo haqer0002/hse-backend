@@ -1,20 +1,39 @@
 import asyncio
-import logging
 
 import asyncpg
 from aiokafka import AIOKafkaProducer
 from aiokafka.errors import KafkaError
+from prometheus_client import Gauge, start_http_server
 
 import database
+from observability.tracing import configure_logging, logger, trace
 
-logger = logging.getLogger(__name__)
+unpublished = Gauge("outbox_unpublished", "Неотправленные события")
+oldest_age = Gauge("outbox_oldest_unpublished_age_seconds", "Возраст самого старого события")
+
+
+async def monitor_outbox() -> None:
+    while True:
+        try:
+            async with database.connect_db() as connection:
+                count, age = await connection.fetchrow(
+                    """
+                    SELECT count(*), coalesce(extract(epoch FROM now() - min(created_at)), 0)
+                    FROM outbox WHERE published_at IS NULL
+                    """
+                )
+            unpublished.set(count)
+            oldest_age.set(age)
+        except (OSError, asyncpg.PostgresError) as error:
+            logger.warning("Не удалось прочитать outbox: %s", error)
+        await asyncio.sleep(1)
 
 
 async def publish_batch(producer: AIOKafkaProducer, limit: int = 100) -> int:
     async with database.connect_db() as connection, connection.transaction():
         rows = await connection.fetch(
             """
-            SELECT id, topic, key, payload FROM outbox
+            SELECT id, topic, key, payload, trace_id FROM outbox
             WHERE published_at IS NULL
             ORDER BY id
             LIMIT $1
@@ -23,9 +42,14 @@ async def publish_batch(producer: AIOKafkaProducer, limit: int = 100) -> int:
             limit,
         )
         for row in rows:
-            await producer.send_and_wait(
-                row["topic"], key=row["key"].encode(), value=row["payload"].encode()
-            )
+            with trace(row["trace_id"]) as request_id:
+                await producer.send_and_wait(
+                    row["topic"],
+                    key=row["key"].encode(),
+                    value=row["payload"].encode(),
+                    headers=[("trace_id", request_id.encode())],
+                )
+                logger.info("Событие outbox %s отправлено в %s", row["id"], row["topic"])
         if rows:
             await connection.execute(
                 "UPDATE outbox SET published_at = now() WHERE id = ANY($1)",
@@ -34,7 +58,7 @@ async def publish_batch(producer: AIOKafkaProducer, limit: int = 100) -> int:
         return len(rows)
 
 
-async def main() -> None:
+async def relay() -> None:
     while True:
         producer = AIOKafkaProducer(bootstrap_servers="localhost:9092")
         try:
@@ -49,6 +73,12 @@ async def main() -> None:
             await producer.stop()
 
 
+async def main() -> None:
+    async with database.connection_pool():
+        await asyncio.gather(relay(), monitor_outbox())
+
+
 if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO)
+    configure_logging("relay")
+    start_http_server(8002)
     asyncio.run(main())

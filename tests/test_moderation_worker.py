@@ -6,10 +6,16 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 from aiokafka import AIOKafkaConsumer, AIOKafkaProducer, ConsumerRecord, TopicPartition
+from prometheus_client import REGISTRY
 
 from jobs import moderation_worker as worker
+from services import prediction
 
 pytestmark = pytest.mark.anyio
+
+
+def messages(status):
+    return REGISTRY.get_sample_value("moderation_messages_total", {"status": status})
 
 
 @pytest.fixture
@@ -28,6 +34,7 @@ def message(pending_event):
         spec=ConsumerRecord,
         topic="moderation.requests",
         partition=1,
+        headers=[],
         offset=42,
         key=str(pending_event["item_id"]).encode(),
         value=json.dumps(pending_event).encode(),
@@ -78,9 +85,15 @@ async def test_shutdown_finishes_current_message(sig, message, predict, monkeypa
 
 @pytest.mark.integration
 async def test_duplicate_event(db, consumer, producer, message, pending_event, predict):
+    duplicate = messages("duplicate")
+    completed = messages("completed")
+    count = REGISTRY.get_sample_value("moderation_task_e2e_seconds_count")
     await worker.process_message(consumer, producer, message)
     await worker.process_message(consumer, producer, message)
 
+    assert messages("duplicate") - duplicate == 1
+    assert messages("completed") - completed == 1
+    assert REGISTRY.get_sample_value("moderation_task_e2e_seconds_count") - count == 1
     predict.assert_called_once()
     producer.send_and_wait.assert_not_awaited()
     assert consumer.commit.await_count == 2
@@ -97,9 +110,13 @@ async def test_duplicate_event(db, consumer, producer, message, pending_event, p
 async def test_temporary_errors_then_success(
     db, consumer, producer, message, pending_event, predict, sleep
 ):
+    retries = REGISTRY.get_sample_value("moderation_retries_total")
+    dlq = REGISTRY.get_sample_value("moderation_dlq_total")
     predict.side_effect = [TimeoutError(), worker.TemporaryModerationError(), False]
     await worker.process_message(consumer, producer, message)
 
+    assert REGISTRY.get_sample_value("moderation_retries_total") - retries == 2
+    assert REGISTRY.get_sample_value("moderation_dlq_total") == dlq
     assert predict.call_count == 3
     assert sleep.await_count == 2
     row = await db.fetchrow(
@@ -122,9 +139,15 @@ async def test_temporary_errors_then_success(
 async def test_failed_moderation(
     db, consumer, producer, message, pending_event, predict, sleep, error, attempts
 ):
+    retries = REGISTRY.get_sample_value("moderation_retries_total")
+    dlq = REGISTRY.get_sample_value("moderation_dlq_total")
+    failed = messages("failed")
     predict.side_effect = error
     await worker.process_message(consumer, producer, message)
 
+    assert REGISTRY.get_sample_value("moderation_retries_total") - retries == attempts - 1
+    assert REGISTRY.get_sample_value("moderation_dlq_total") - dlq == 1
+    assert messages("failed") - failed == 1
     assert predict.call_count == attempts
     assert sleep.await_count == attempts - 1
     producer.send_and_wait.assert_awaited_once()
@@ -146,6 +169,67 @@ async def test_failed_moderation(
     assert row["is_violation"] is None
     assert row["processed_at"] is not None
     consumer.commit.assert_awaited_once_with({TopicPartition(message.topic, 1): 43})
+
+
+@pytest.mark.integration
+async def test_injected_model_error_then_success(
+    db, consumer, producer, message, pending_event, sleep, monkeypatch
+):
+    monkeypatch.setattr(prediction, "MODEL_FAILURE_RATE", 0.2)
+    monkeypatch.setattr(prediction, "random", Mock(side_effect=[0.1, 0.9]))
+    errors = REGISTRY.get_sample_value("model_predictions_total", {"result": "error"})
+    retries = REGISTRY.get_sample_value("moderation_retries_total")
+    completed = messages("completed")
+
+    await worker.process_message(consumer, producer, message)
+
+    after = REGISTRY.get_sample_value("model_predictions_total", {"result": "error"})
+    assert after - errors == 1
+    assert REGISTRY.get_sample_value("moderation_retries_total") - retries == 1
+    assert messages("completed") - completed == 1
+    assert await db.fetchval(
+        "SELECT status FROM moderation_results WHERE id = $1", pending_event["task_id"]
+    ) == "completed"
+    producer.send_and_wait.assert_not_awaited()
+    consumer.commit.assert_awaited_once()
+
+
+@pytest.mark.integration
+async def test_worker_model_timeout(
+    db, consumer, producer, message, pending_event, model_sleep, monkeypatch
+):
+    monkeypatch.setattr(prediction, "MODEL_DELAY_MIN_S", 0.05)
+    monkeypatch.setattr(prediction, "MODEL_DELAY_MAX_S", 0.05)
+    monkeypatch.setattr(prediction, "MODEL_TIMEOUT_S", 0.005)
+    monkeypatch.setattr(worker, "backoff_delay", lambda attempt: 0)
+    model_sleep.side_effect = asyncio.sleep
+    timeouts = REGISTRY.get_sample_value("model_predictions_total", {"result": "timeout"})
+    retries = REGISTRY.get_sample_value("moderation_retries_total")
+    dlq = REGISTRY.get_sample_value("moderation_dlq_total")
+    count = REGISTRY.get_sample_value("moderation_task_e2e_seconds_count")
+
+    await worker.process_message(consumer, producer, message)
+
+    after = REGISTRY.get_sample_value("model_predictions_total", {"result": "timeout"})
+    assert after - timeouts == 3
+    assert REGISTRY.get_sample_value("moderation_retries_total") - retries == 2
+    assert REGISTRY.get_sample_value("moderation_dlq_total") - dlq == 1
+    assert REGISTRY.get_sample_value("moderation_task_e2e_seconds_count") - count == 1
+    assert await db.fetchval(
+        "SELECT status FROM moderation_results WHERE id = $1", pending_event["task_id"]
+    ) == "failed"
+
+
+@pytest.mark.integration
+async def test_model_timeout_then_permanent_error(consumer, producer, message, predict, sleep):
+    retries = REGISTRY.get_sample_value("moderation_retries_total")
+    dlq = REGISTRY.get_sample_value("moderation_dlq_total")
+    predict.side_effect = [prediction.ModelTimeout(), worker.PermanentModerationError()]
+    await worker.process_message(consumer, producer, message)
+
+    assert REGISTRY.get_sample_value("moderation_retries_total") - retries == 1
+    assert REGISTRY.get_sample_value("moderation_dlq_total") - dlq == 1
+    assert predict.await_count == 2
 
 
 @pytest.mark.integration
@@ -232,11 +316,13 @@ async def test_invalid_message_does_not_fail_pending_task(
 
 @pytest.mark.integration
 async def test_dlq_failure_does_not_commit(consumer, producer, message):
+    dlq = REGISTRY.get_sample_value("moderation_dlq_total")
     message.value = b"{}"
     producer.send_and_wait.side_effect = ConnectionError()
     with pytest.raises(ConnectionError):
         await worker.process_message(consumer, producer, message)
     consumer.commit.assert_not_awaited()
+    assert REGISTRY.get_sample_value("moderation_dlq_total") == dlq
 
 
 @pytest.mark.parametrize(

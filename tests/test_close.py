@@ -136,3 +136,46 @@ async def test_close_keeps_other_items(
     assert await db.fetchval(
         "SELECT item_id FROM moderation_results WHERE id = $1", task_id
     ) == other
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("endpoint", ["predict", "simple_predict"])
+async def test_close_before_cache_write(
+    api_client, saved_advertisement, advertisement, redis_cache, monkeypatch, endpoint
+):
+    _, item_id = saved_advertisement
+    advertisement["item_id"] = item_id
+    write = redis_cache.set
+
+    async def close_before_write(name, value):
+        response = await api_client.post("/close", json={"item_id": item_id})
+        assert response.status_code == 204
+        await write(name, value)
+
+    url = f"/simple_predict?item_id={item_id}"
+    with monkeypatch.context() as race:
+        race.setattr(redis_cache, "set", close_before_write)
+        if endpoint == "predict":
+            await api_client.post("/predict", json=advertisement)
+        else:
+            await api_client.get(url)
+
+    assert await redis_cache.get(f"request:{item_id}") is None
+    assert await redis_cache.get(f"item:{item_id}") is None
+    assert (await api_client.get(url)).status_code == 404
+
+
+@pytest.mark.integration
+async def test_close_during_simple_predict(
+    api_client, saved_advertisement, redis_cache, model_sleep
+):
+    _, item_id = saved_advertisement
+
+    async def close_during_prediction(delay):
+        response = await api_client.post("/close", json={"item_id": item_id})
+        assert response.status_code == 204
+
+    model_sleep.side_effect = close_during_prediction
+    response = await api_client.get("/simple_predict", params={"item_id": item_id})
+    assert response.status_code == 404
+    assert await redis_cache.get(f"item:{item_id}") is None

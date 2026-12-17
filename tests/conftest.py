@@ -36,6 +36,7 @@ def advertisement():
 @pytest.fixture
 def cache_mock():
     storage = AsyncMock(spec=cache.PredictionCache)
+    storage.resolve.side_effect = lambda key: key
     storage.get.return_value = None
     return storage
 
@@ -68,7 +69,8 @@ def service(repository):
 
 
 @pytest.fixture
-def client(service, audit_log):
+def client(service, audit_log, monkeypatch):
+    monkeypatch.setattr("main.configure_logging", lambda process: None)
     app.dependency_overrides[get_prediction_service] = lambda: service
     try:
         with TestClient(app, raise_server_exceptions=False) as test_client:
@@ -90,11 +92,12 @@ def anyio_backend():
 
 
 @pytest.fixture
-async def redis_cache(monkeypatch):
+async def redis_cache(monkeypatch, tmp_path):
     prefix = f"test:{uuid4()}"
     async with Redis.from_url(cache.REDIS_URL, decode_responses=True) as client:
         monkeypatch.setattr(cache.prediction_cache, "client", client)
         monkeypatch.setattr(cache.prediction_cache, "prefix", prefix)
+        monkeypatch.setattr(cache, "GENERATION_DIR", tmp_path)
         try:
             yield cache.prediction_cache
         finally:

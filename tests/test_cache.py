@@ -1,10 +1,14 @@
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from unittest.mock import AsyncMock, MagicMock
+from uuid import uuid4
 
 import pytest
+from redis.exceptions import ConnectionError as RedisConnectionError
 
 import cache
 import database
-from repositories.moderation import ModerationRepository
+from jobs import moderation_worker as worker
 from schemas.moderation import ModerationEvent, ModerationResult
 
 pytestmark = pytest.mark.anyio
@@ -63,11 +67,108 @@ async def test_close_invalidates_all_keys(repository, cache_mock, connection):
     )
 
 
-async def test_failed_task_invalidates_pending_result(connection, cache_mock):
+async def test_failed_task_invalidates_pending_result(connection, cache_mock, monkeypatch):
     connection.fetchval.return_value = 7
-    tasks = ModerationRepository(connection, cache_mock)
-    await tasks.fail(7, "Model timeout")
+    monkeypatch.setattr(worker, "prediction_cache", cache_mock)
+    event = ModerationEvent(
+        task_id=7, item_id=10, event_id=uuid4(), created_at=datetime.now(timezone.utc)
+    )
+    await worker.save_failure(event, "Model timeout")
     cache_mock.delete.assert_awaited_once_with("task:7")
+
+
+@pytest.mark.integration
+async def test_close_when_redis_unavailable(
+    api_client, saved_advertisement, redis_cache, monkeypatch
+):
+    _, item_id = saved_advertisement
+    url = f"/simple_predict?item_id={item_id}"
+    assert (await api_client.get(url)).status_code == 200
+    old_key = await redis_cache.resolve(f"item:{item_id}")
+
+    with monkeypatch.context() as offline:
+        pipeline = MagicMock(side_effect=RedisConnectionError)
+        offline.setattr(redis_cache.client, "pipeline", pipeline)
+        response = await api_client.post("/close", json={"item_id": item_id})
+        assert response.status_code == 204
+
+    assert await redis_cache.client.exists(old_key.name)
+    assert (await api_client.get(url)).status_code == 404
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("status", ["completed", "failed"])
+async def test_worker_invalidation_when_redis_unavailable(
+    api_client, pending_event, redis_cache, monkeypatch, status
+):
+    event = ModerationEvent.model_validate(pending_event)
+    url = f"/moderation_result/{event.task_id}"
+    assert (await api_client.get(url)).json()["status"] == "pending"
+    client = MagicMock()
+    client.pipeline.side_effect = RedisConnectionError
+    storage = cache.PredictionCache(client, redis_cache.prefix)
+    monkeypatch.setattr(worker, "prediction_cache", storage)
+
+    if status == "completed":
+        await worker.handle_event(event)
+    else:
+        await worker.save_failure(event, "Model timeout")
+
+    assert (await api_client.get(url)).json()["status"] == status
+
+
+@pytest.mark.integration
+async def test_late_pending_write_after_completion(
+    api_client, pending_event, redis_cache, monkeypatch
+):
+    event = ModerationEvent.model_validate(pending_event)
+    url = f"/moderation_result/{event.task_id}"
+    write = redis_cache.set
+
+    async def complete_before_write(name, value):
+        await worker.handle_event(event)
+        await write(name, value)
+
+    with monkeypatch.context() as race:
+        race.setattr(redis_cache, "set", complete_before_write)
+        assert (await api_client.get(url)).status_code == 200
+    assert (await api_client.get(url)).json()["status"] == "completed"
+
+
+@pytest.mark.integration
+async def test_db_released_before_cache_io(
+    db, api_client, pending_event, redis_cache, advertisement, monkeypatch
+):
+    event = ModerationEvent.model_validate(pending_event)
+    advertisement["item_id"] = event.item_id
+    active = False
+
+    @asynccontextmanager
+    async def connect():
+        nonlocal active
+        active = True
+        try:
+            yield db
+        finally:
+            active = False
+
+    def checked(operation):
+        async def call(*args, **kwargs):
+            assert not active
+            return await operation(*args, **kwargs)
+
+        return call
+
+    monkeypatch.setattr(database, "connect_db", connect)
+    for method in ("resolve", "get", "set", "delete"):
+        monkeypatch.setattr(redis_cache, method, checked(getattr(redis_cache, method)))
+
+    assert (await api_client.post("/predict", json=advertisement)).status_code == 200
+    assert (await api_client.get(f"/simple_predict?item_id={event.item_id}")).status_code == 200
+    assert (await api_client.get(f"/moderation_result/{event.task_id}")).status_code == 200
+    assert await worker.handle_event(event) == "completed"
+    response = await api_client.post("/close", json={"item_id": event.item_id})
+    assert response.status_code == 204
 
 
 @pytest.mark.integration
@@ -96,11 +197,10 @@ async def test_pending_cache_invalidated(
     assert (await api_client.get(url)).json()["status"] == "pending"
     assert await redis_cache.get(key) is not None
 
-    tasks = ModerationRepository(db)
     if status == "completed":
-        await tasks.complete(event, False)
+        await worker.handle_event(event)
     else:
-        await tasks.fail(event.task_id, "Model timeout")
+        await worker.save_failure(event, "Model timeout")
 
     assert await redis_cache.get(key) is None
     response = await api_client.get(url)

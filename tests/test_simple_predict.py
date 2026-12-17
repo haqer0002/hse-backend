@@ -115,4 +115,4 @@ async def test_simple_predict_openapi(api_client):
     assert parameter["in"] == "query"
     assert parameter["required"] is True
     assert "requestBody" not in operation
-    assert set(operation["responses"]) == {"200", "400", "404", "500"}
+    assert set(operation["responses"]) == {"200", "400", "404", "500", "503"}

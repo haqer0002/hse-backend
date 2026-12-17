@@ -38,7 +38,6 @@ class ItemRepository:
             FROM items
             JOIN users ON users.id = items.seller_id
             WHERE items.id = $1 AND NOT items.is_closed
-            FOR SHARE OF items
             """,
             item_id,
         )
@@ -50,7 +49,7 @@ class ItemRepository:
         if not 0 < item_id <= MAX_DATABASE_ID:
             return False
         closed = await self._connection.fetchval(
-            "SELECT is_closed FROM items WHERE id = $1 FOR SHARE", item_id
+            "SELECT is_closed FROM items WHERE id = $1", item_id
         )
         return bool(closed)
 

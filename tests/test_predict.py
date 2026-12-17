@@ -36,7 +36,7 @@ def test_predict_openapi_contract(client, advertisement):
     assert response.status_code == 200
     schema = response.json()
     operation = schema["paths"]["/predict"]["post"]
-    assert set(operation["responses"]) == {"200", "400", "500"}
+    assert set(operation["responses"]) == {"200", "400", "500", "503"}
     response_schema = operation["responses"]["200"]["content"]["application/json"]
     assert response_schema["schema"]["type"] == "boolean"
     request_schema = schema["components"]["schemas"]["PredictRequest"]

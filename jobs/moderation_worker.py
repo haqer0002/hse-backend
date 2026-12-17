@@ -1,6 +1,5 @@
 import asyncio
 import json
-import logging
 import os
 import random
 import signal
@@ -8,14 +7,16 @@ from datetime import datetime, timezone
 
 import asyncpg
 from aiokafka import AIOKafkaConsumer, AIOKafkaProducer, ConsumerRecord, TopicPartition
+from prometheus_client import Counter, Histogram, start_http_server
 from pydantic import ValidationError
 
 import database
 from cache import prediction_cache
+from observability.tracing import configure_logging, logger, trace
 from repositories.items import ItemRepository
 from repositories.moderation import REQUESTS_TOPIC, ModerationRepository
 from schemas.moderation import ModerationEvent
-from services.prediction import has_violations
+from services.prediction import ModelError, ModelTimeout, has_violations
 
 MAX_ATTEMPTS = 3
 BASE_DELAY = 0.5
@@ -27,7 +28,15 @@ CONNECTION_ERRORS = (
     asyncpg.CannotConnectNowError,
     asyncpg.TooManyConnectionsError,
 )
-logger = logging.getLogger(__name__)
+messages_total = Counter("moderation_messages_total", "Сообщения воркера", ["status"])
+retries = Counter("moderation_retries_total", "Повторные попытки модерации")
+dlq = Counter("moderation_dlq_total", "Сообщения, отправленные в DLQ")
+task_e2e = Histogram(
+    "moderation_task_e2e_seconds", "От создания задачи до записи результата",
+    buckets=(0.1, 0.25, 0.5, 1, 2, 3, 5, 10, 15, 30, 60, 120, 300, 600),
+)
+for status in ("completed", "duplicate", "failed"):
+    messages_total.labels(status)
 
 
 class TemporaryModerationError(Exception):
@@ -49,33 +58,46 @@ def parse_event(value: bytes | None) -> ModerationEvent:
         raise PermanentModerationError("Invalid moderation event") from error
 
 
-async def handle_event(event: ModerationEvent) -> None:
+def observe_task_duration(event: ModerationEvent) -> None:
+    elapsed = datetime.now(event.created_at.tzinfo) - event.created_at
+    task_e2e.observe(elapsed.total_seconds())
+
+
+async def handle_event(event: ModerationEvent) -> str:
     try:
+        async with database.connect_db() as connection:
+            if await connection.fetchval(
+                "SELECT 1 FROM processed_events WHERE event_id = $1", event.event_id
+            ):
+                return "duplicate"
+            item = await ItemRepository(connection).get_for_prediction(event.item_id)
+        if item is None:
+            raise PermanentModerationError("Item not found")
+
+        result = await has_violations(item)
         async with database.connect_db() as connection, connection.transaction():
             tasks = ModerationRepository(connection)
             if not await tasks.mark_processed(event.event_id):
-                logger.info("Пропускаем повтор события %s", event.event_id)
-                return
-
-            item = await ItemRepository(connection).get_for_prediction(event.item_id)
-            if item is None:
-                raise PermanentModerationError("Item not found")
-            result = await has_violations(item)
+                return "duplicate"
             if not await tasks.complete(event, result):
                 raise PermanentModerationError("No matching pending task")
-    except CONNECTION_ERRORS as error:
+        observe_task_duration(event)
+        await prediction_cache.delete(f"task:{event.task_id}", f"item:{event.item_id}")
+        return "completed"
+    except (*CONNECTION_ERRORS, ModelError, ModelTimeout) as error:
         raise TemporaryModerationError(str(error) or type(error).__name__) from error
 
 
-async def handle_with_retry(event: ModerationEvent) -> None:
+async def handle_with_retry(event: ModerationEvent) -> str:
     for attempt in range(MAX_ATTEMPTS):
         try:
-            await handle_event(event)
-            return
-        except TemporaryModerationError:
+            return await handle_event(event)
+        except TemporaryModerationError as error:
             if attempt == MAX_ATTEMPTS - 1:
                 raise
+            logger.warning("Повтор задачи %s: %s", event.task_id, error)
             await asyncio.sleep(backoff_delay(attempt))
+            retries.inc()
 
 
 async def save_failure(event: ModerationEvent, error: str) -> None:
@@ -83,8 +105,12 @@ async def save_failure(event: ModerationEvent, error: str) -> None:
         try:
             async with database.connect_db() as connection, connection.transaction():
                 tasks = ModerationRepository(connection)
-                if await tasks.mark_processed(event.event_id):
-                    await tasks.fail(event.task_id, error)
+                if not await tasks.mark_processed(event.event_id):
+                    return
+                updated = await tasks.fail(event.task_id, error)
+            if updated:
+                observe_task_duration(event)
+                await prediction_cache.delete(f"task:{event.task_id}")
             return
         except CONNECTION_ERRORS as exc:
             logger.warning(
@@ -121,6 +147,7 @@ async def send_to_dlq(
         f"{REQUESTS_TOPIC}.dlq", key=msg.key, value=json.dumps(payload).encode()
     )
 
+    dlq.inc()
     if event is not None:
         await save_failure(event, reason)
 
@@ -128,15 +155,24 @@ async def send_to_dlq(
 async def process_message(
     consumer: AIOKafkaConsumer, producer: AIOKafkaProducer, msg: ConsumerRecord
 ) -> None:
-    event = None
-    try:
-        event = parse_event(msg.value)
-        await handle_with_retry(event)
-    except (PermanentModerationError, TemporaryModerationError) as error:
-        await send_to_dlq(producer, msg, error, event)
+    request_id = dict(msg.headers or []).get("trace_id") or b""
+    with trace(request_id.decode(errors="replace")):
+        event = None
+        try:
+            event = parse_event(msg.value)
+            status = await handle_with_retry(event)
+        except (PermanentModerationError, TemporaryModerationError) as error:
+            await send_to_dlq(producer, msg, error, event)
+            status = "failed"
 
-    partition = TopicPartition(msg.topic, msg.partition)
-    await consumer.commit({partition: msg.offset + 1})
+        messages_total.labels(status).inc()
+        if event is not None:
+            logger.info("Задача %s: %s", event.task_id, status)
+        else:
+            logger.warning("Некорректное сообщение отправлено в DLQ")
+
+        partition = TopicPartition(msg.topic, msg.partition)
+        await consumer.commit({partition: msg.offset + 1})
 
 
 async def main() -> None:
@@ -146,6 +182,7 @@ async def main() -> None:
         loop.add_signal_handler(sig, stop.set)
 
     async with (
+        database.connection_pool(),
         prediction_cache.client,
         AIOKafkaConsumer(
             REQUESTS_TOPIC,
@@ -167,5 +204,6 @@ async def main() -> None:
 
 
 if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO)
+    configure_logging("worker")
+    start_http_server(int(os.getenv("WORKER_METRICS_PORT", "8001")))
     asyncio.run(main())

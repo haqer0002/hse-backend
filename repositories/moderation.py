@@ -2,18 +2,15 @@ from uuid import UUID, uuid4
 
 from asyncpg import Connection
 
-from cache import PredictionCache, prediction_cache
+from observability.tracing import trace_id
 from schemas.moderation import ModerationEvent
 
 REQUESTS_TOPIC = "moderation.requests"
 
 
 class ModerationRepository:
-    def __init__(
-        self, connection: Connection, cache: PredictionCache = prediction_cache
-    ) -> None:
+    def __init__(self, connection: Connection) -> None:
         self._connection = connection
-        self._cache = cache
 
     async def create(self, item_id: int) -> int | None:
         async with self._connection.transaction():
@@ -31,13 +28,14 @@ class ModerationRepository:
             event = ModerationEvent(event_id=uuid4(), **row)
             await self._connection.execute(
                 """
-                INSERT INTO outbox (event_id, topic, key, payload)
-                VALUES ($1, $2, $3, $4)
+                INSERT INTO outbox (event_id, topic, key, payload, trace_id)
+                VALUES ($1, $2, $3, $4, $5)
                 """,
                 event.event_id,
                 REQUESTS_TOPIC,
                 str(item_id),
                 event.model_dump_json(),
+                trace_id.get(),
             )
             return event.task_id
 
@@ -63,12 +61,9 @@ class ModerationRepository:
             event.item_id,
             result,
         )
-        if task_id is None:
-            return False
-        await self._cache.delete(f"task:{task_id}", f"item:{event.item_id}")
-        return True
+        return task_id is not None
 
-    async def fail(self, task_id: int, error: str) -> None:
+    async def fail(self, task_id: int, error: str) -> bool:
         updated = await self._connection.fetchval(
             """
             UPDATE moderation_results
@@ -79,5 +74,4 @@ class ModerationRepository:
             task_id,
             error,
         )
-        if updated is not None:
-            await self._cache.delete(f"task:{task_id}")
+        return updated is not None
